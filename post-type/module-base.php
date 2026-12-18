@@ -20,6 +20,7 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
     }
 
     private $pending_link = null;
+    private static $ignored_membership = 0;
 
     private static $_instance = null;
     public static function instance() {
@@ -259,7 +260,8 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
 
         $user_id = (string) get_current_user_id();
         $connections = array_filter( $connections, function ( $connection ) use ( $user_id ) {
-            return empty( p2p_get_meta( $connection->p2p_id, 'dt_membership_unmanaged', false ) )
+            return (int) $connection->p2p_id !== self::$ignored_membership
+                && empty( p2p_get_meta( $connection->p2p_id, 'dt_membership_unmanaged', false ) )
                 && !in_array( $user_id, p2p_get_meta( $connection->p2p_id, 'dt_membership_unmanaged_for', false ), true );
         } );
 
@@ -549,7 +551,11 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
         if ( !get_current_user_id() || current_user_can( 'update_any_' . $this->post_type ) ){
             return;
         }
-        if ( !DT_Posts::can_update( $this->post_type, (int) $connection->p2p_to ) ){
+        // check without the new membership, which would otherwise count as the acting user's own
+        self::$ignored_membership = (int) $p2p_id;
+        $can_update = DT_Posts::can_update( $this->post_type, (int) $connection->p2p_to );
+        self::$ignored_membership = 0;
+        if ( !$can_update ){
             p2p_update_meta( $p2p_id, 'dt_membership_unmanaged', 1 );
         }
     }

@@ -493,7 +493,7 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
             }
             $allowed = $team_id ? DT_Posts::can_update( $this->post_type, $team_id ) : current_user_can( 'update_any_' . $this->post_type );
             if ( !$allowed ){
-                return new WP_Error( __FUNCTION__, 'You do not have permission to add this contact to that team', array( 'status' => 403 ) );
+                return new WP_Error( __FUNCTION__, __( 'You do not have permission to add this contact to that team', 'disciple-tools-team-module' ), array( 'status' => 403 ) );
             }
         }
         return $fields;

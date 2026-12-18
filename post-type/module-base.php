@@ -19,6 +19,8 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
         return 'teams';
     }
 
+    private $pending_link = null;
+
     private static $_instance = null;
     public static function instance() {
         if ( is_null( self::$_instance ) ) {
@@ -45,8 +47,10 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
 
         add_filter( 'dt_post_create_fields', array( $this, 'dt_post_create_fields' ), 50, 2 );
         add_filter( 'dt_post_update_fields', array( $this, 'dt_post_update_fields' ), 50, 4 );
-        add_filter( 'update_user_metadata', array( $this, 'dt_user_contact_link_guard' ), 10, 4 );
-        add_filter( 'add_user_metadata', array( $this, 'dt_user_contact_link_guard' ), 10, 4 );
+        add_filter( 'update_user_metadata', array( $this, 'dt_check_contact_link' ), 10, 4 );
+        add_filter( 'add_user_metadata', array( $this, 'dt_check_contact_link' ), 10, 4 );
+        add_action( 'updated_user_meta', array( $this, 'dt_mark_unmanaged_link' ), 10, 4 );
+        add_action( 'added_user_meta', array( $this, 'dt_mark_unmanaged_link' ), 10, 4 );
         add_action( 'p2p_created_connection', array( $this, 'dt_mark_unmanaged_membership' ) );
         add_filter( 'dt_post_create_fields', array( $this, 'dt_strip_membership_mark_on_create' ), 10, 2 );
         add_filter( 'dt_post_update_fields', array( $this, 'dt_strip_membership_mark_on_update' ), 10, 4 );
@@ -253,8 +257,10 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
             'from' => $contact_id,
         ));
 
-        $connections = array_filter( $connections, function ( $connection ) {
-            return empty( p2p_get_meta( $connection->p2p_id, 'dt_membership_unmanaged', false ) );
+        $user_id = (string) get_current_user_id();
+        $connections = array_filter( $connections, function ( $connection ) use ( $user_id ) {
+            return empty( p2p_get_meta( $connection->p2p_id, 'dt_membership_unmanaged', false ) )
+                && !in_array( $user_id, p2p_get_meta( $connection->p2p_id, 'dt_membership_unmanaged_for', false ), true );
         } );
 
         $team_ids = array_map( function ( $connection ) {
@@ -286,7 +292,8 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
             WHERE p2p.p2p_type = CONCAT(%s, '_to_teams')
             AND pm.meta_value = %d
             AND NOT EXISTS ( SELECT 1 FROM $wpdb->p2pmeta um WHERE um.p2p_id = p2p2.p2p_id AND um.meta_key = 'dt_membership_unmanaged' )
-        ", $post_type, self::post_type() . '_to_contacts', $post_type, $current_user ) );
+            AND NOT EXISTS ( SELECT 1 FROM $wpdb->p2pmeta uf WHERE uf.p2p_id = p2p2.p2p_id AND uf.meta_key = 'dt_membership_unmanaged_for' AND uf.meta_value = %s )
+        ", $post_type, self::post_type() . '_to_contacts', $post_type, $current_user, (string) $current_user ) );
 
         return $results;
     }
@@ -422,7 +429,8 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
                 AND user_team.p2p_type = %s
                 AND team_posts.p2p_type LIKE %s
                 AND NOT EXISTS ( SELECT 1 FROM $wpdb->p2pmeta um WHERE um.p2p_id = user_team.p2p_id AND um.meta_key = 'dt_membership_unmanaged' )
-            ", $contact_id, self::post_type() . '_to_contacts', '%' . $wpdb->esc_like( '_to_' . self::post_type() )));
+                AND NOT EXISTS ( SELECT 1 FROM $wpdb->p2pmeta uf WHERE uf.p2p_id = user_team.p2p_id AND uf.meta_key = 'dt_membership_unmanaged_for' AND uf.meta_value = %s )
+            ", $contact_id, self::post_type() . '_to_contacts', '%' . $wpdb->esc_like( '_to_' . self::post_type() ), (string) get_current_user_id() ));
 
             // Check if current post_id is in user's list of accessible posts
             foreach ( $accessible_post_ids as $p2p ) {
@@ -512,7 +520,12 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
         foreach ( $keys as $key ){
             if ( isset( $fields[$key]['values'] ) && is_array( $fields[$key]['values'] ) ){
                 foreach ( $fields[$key]['values'] as $i => $value ){
-                    if ( is_array( $value ) && isset( $value['meta'] ) ){
+                    if ( !is_array( $value ) || !isset( $value['meta'] ) ){
+                        continue;
+                    }
+                    if ( is_array( $value['meta'] ) ){
+                        unset( $fields[$key]['values'][$i]['meta']['dt_membership_unmanaged'], $fields[$key]['values'][$i]['meta']['dt_membership_unmanaged_for'] );
+                    } else {
                         unset( $fields[$key]['values'][$i]['meta'] );
                     }
                 }
@@ -541,32 +554,47 @@ class Disciple_Tools_Team_Module_Base extends DT_Module_Base {
         }
     }
 
-    /** Refuses to link a profile to a contact in teams the acting user has no permission over. */
-    public function dt_user_contact_link_guard( $check, $user_id, $meta_key, $meta_value ){
+    /**
+     * Before a profile is linked to a contact, notes the contact's team memberships that the acting user has no
+     * permission over. Read before the write, so the acting user's own teams are those of their current link.
+     */
+    public function dt_check_contact_link( $check, $user_id, $meta_key, $meta_value ){
         global $wpdb;
-        if ( $check !== null || $meta_key !== $wpdb->get_blog_prefix() . 'corresponds_to_contact' || !is_scalar( $meta_value ) ){
+        if ( $meta_key !== $wpdb->get_blog_prefix() . 'corresponds_to_contact' ){
             return $check;
         }
-        $contact_id = (int) $meta_value;
-        if ( $contact_id < 1 || !get_current_user_id() || current_user_can( 'update_any_' . $this->post_type ) ){
+        $this->pending_link = null;
+        $contact_id = is_scalar( $meta_value ) ? (int) $meta_value : 0;
+        if ( $check !== null || $contact_id < 1 || !get_current_user_id() ){
             return $check;
         }
-        if ( (int) get_user_option( 'corresponds_to_contact', $user_id ) === $contact_id ){
-            return $check;
-        }
-        if ( (string) get_post_meta( $contact_id, 'corresponds_to_user', true ) === (string) $user_id && get_post_meta( $contact_id, 'type', true ) === 'user' ){
-            return $check;
-        }
-        $team_ids = $wpdb->get_col( $wpdb->prepare( "SELECT p2p_to FROM $wpdb->p2p WHERE p2p_type = %s AND p2p_from = %d", $this->post_type . '_to_contacts', $contact_id ) );
-        if ( $wpdb->last_error !== '' ){
-            return false;
-        }
-        foreach ( $team_ids as $team_id ){
-            if ( !DT_Posts::can_update( $this->post_type, (int) $team_id ) ){
-                return false;
+        $p2p_ids = array();
+        if ( !current_user_can( 'update_any_' . $this->post_type ) ){
+            if ( (int) get_user_option( 'corresponds_to_contact', $user_id ) === $contact_id ){
+                return $check;
+            }
+            foreach ( p2p_get_connections( $this->post_type . '_to_contacts', array( 'from' => $contact_id ) ) as $connection ){
+                if ( !DT_Posts::can_update( $this->post_type, (int) $connection->p2p_to ) ){
+                    $p2p_ids[] = (int) $connection->p2p_id;
+                }
             }
         }
+        $this->pending_link = array( 'user_id' => (int) $user_id, 'contact_id' => $contact_id, 'p2p_ids' => $p2p_ids );
         return $check;
+    }
+
+    /** Once the link is written, marks those memberships for the linked user; they grant that user no team access. */
+    public function dt_mark_unmanaged_link( $meta_id, $user_id, $meta_key, $meta_value ){
+        global $wpdb;
+        $link = $this->pending_link;
+        if ( !$link || $meta_key !== $wpdb->get_blog_prefix() . 'corresponds_to_contact' || $link['user_id'] !== (int) $user_id || !is_scalar( $meta_value ) || $link['contact_id'] !== (int) $meta_value ){
+            return;
+        }
+        $this->pending_link = null;
+        delete_metadata( 'p2p', 0, 'dt_membership_unmanaged_for', (string) $user_id, true );
+        foreach ( $link['p2p_ids'] as $p2p_id ){
+            p2p_add_meta( $p2p_id, 'dt_membership_unmanaged_for', (string) $user_id );
+        }
     }
 
     public static function dt_filter_get_viewable_compact( $result, $post_type, $search_string, $args ) {
